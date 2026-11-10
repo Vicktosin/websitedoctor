@@ -556,6 +556,28 @@ awd_test_assert(awd_requires_php_header('') === null && awd_requires_php_header(
 $fixture_report = awd_collect_diagnostics(array());
 awd_test_assert(isset($fixture_report['plugins']) && is_array($fixture_report['plugins']), 'diagnostics must still list plugins');
 
+// Syncs stay within the central app's limits (0.9.4). One over-long finding, page list or path used to
+// make the app reject the whole sync with "Diagnostic payload is invalid."
+$bounded = awd_bound_diagnostics(array(
+    'editablePages' => array_fill(0, 140, array('id' => 1, 'url' => 'https://example.com/', 'postType' => 'page')),
+    'issues' => array(
+        array('fingerprint' => 'integrity:theme-modified:astra.child v2', 'title' => str_repeat('T', 250), 'description' => str_repeat('é', 2500), 'severity' => 'high'),
+        array('fingerprint' => '', 'title' => 'No identifier', 'description' => '', 'severity' => 'low'),
+    ),
+    'integrity' => array(
+        'core' => array('modified' => array(str_repeat('a/', 200) . 'x.php'), 'missing' => array(), 'unknownPhp' => array()),
+        'uploadsPhp' => array_fill(0, 60, 'wp-content/uploads/x.php'),
+        'suspiciousFiles' => array(array('path' => 'x.php', 'signatures' => array_fill(0, 25, str_repeat('s', 80)))),
+        'fileHashes' => array(str_repeat('p', 301) => str_repeat('0', 64), 'ok.php' => str_repeat('1', 64)),
+    ),
+));
+awd_test_assert(count($bounded['editablePages']) === 100, 'editable pages must be capped at 100');
+awd_test_assert(count($bounded['issues']) === 1 && $bounded['issues'][0]['fingerprint'] === 'integrity:theme-modified:astra-child-v2', 'finding identifiers must be cleaned the same way as the central app, and empty ones dropped');
+awd_test_assert(strlen($bounded['issues'][0]['title']) === 200 && mb_strlen($bounded['issues'][0]['description'], 'UTF-8') === 2000 && mb_check_encoding($bounded['issues'][0]['description'], 'UTF-8'), 'finding text must be cut to the limits without splitting characters');
+awd_test_assert(strlen($bounded['integrity']['core']['modified'][0]) === 300 && count($bounded['integrity']['uploadsPhp']) === 50, 'integrity paths and lists must be bounded');
+awd_test_assert(count($bounded['integrity']['suspiciousFiles'][0]['signatures']) === 20 && strlen($bounded['integrity']['suspiciousFiles'][0]['signatures'][0]) === 60, 'signature lists must be bounded');
+awd_test_assert(array_keys((array) $bounded['integrity']['fileHashes']) === array('ok.php'), 'over-long hashed paths must be left out');
+
 // Moving code into place clears PHP's opcode cache for it (0.9.3). Without that, the request right after
 // a plugin upgrade ran cached old files next to new ones ("Class ... not found") and the health check
 // rolled back a good package. Run in a child PHP with the cache on and a long recheck interval, like a host.
