@@ -2,7 +2,7 @@
 /**
  * Plugin Name: AI Website Doctor
  * Description: Connects this WordPress site to a locally hosted AI Website Doctor for diagnostics and explicitly approved repairs.
- * Version: 0.9.3
+ * Version: 0.9.4
  * Requires at least: 6.2
  * Requires PHP: 7.2
  * License: GPL-2.0-or-later
@@ -13,7 +13,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('AWD_VERSION', '0.9.3');
+define('AWD_VERSION', '0.9.4');
 define('AWD_OPTION', 'ai_website_doctor_settings');
 define('AWD_RECOVERY_OPTION', 'ai_website_doctor_recovery_points');
 define('AWD_SYNC_OPTION', 'ai_website_doctor_sync_state');
@@ -1250,6 +1250,7 @@ function awd_collect_diagnostics(array $settings): array
         'issues' => array_slice($issues, 0, 50),
     );
     if ($authorized_log_excerpt !== '') $diagnostics['authorizedLogExcerpt'] = $authorized_log_excerpt;
+    $diagnostics = awd_bound_diagnostics($diagnostics);
     $encoded = wp_json_encode($diagnostics);
     if (is_string($encoded) && strlen($encoded) > 90000) {
         $diagnostics['plugins'] = array_slice($diagnostics['plugins'], 0, 50);
@@ -1259,6 +1260,73 @@ function awd_collect_diagnostics(array $settings): array
             $diagnostics['integrity'][$key] = array_slice((array) ($diagnostics['integrity'][$key] ?? array()), 0, 20);
         }
         $diagnostics['integrity']['truncated'] = true;
+    }
+    return $diagnostics;
+}
+
+/** Cut text to a character limit without splitting a multibyte character. */
+function awd_truncate_text($value, int $limit): string
+{
+    $value = (string) $value;
+    if (strlen($value) <= $limit) return $value;
+    return function_exists('mb_substr') ? (string) mb_substr($value, 0, $limit, 'UTF-8') : substr($value, 0, $limit);
+}
+
+/** Same rule as the central app: anything outside letters, digits, ':', '_' and '-' becomes '-'. */
+function awd_clean_fingerprint($value): string
+{
+    return substr((string) preg_replace('/[^a-z0-9:_-]+/i', '-', (string) $value), 0, 100);
+}
+
+/**
+ * Keep a sync within the central app's limits. The app repairs (or, before 9 Nov 2026, rejected) a payload that
+ * breaks one, so values built from site data (paths, theme folders, page counts, finding text) are bounded here.
+ */
+function awd_bound_diagnostics(array $diagnostics): array
+{
+    $diagnostics['editablePages'] = array_slice((array) ($diagnostics['editablePages'] ?? array()), 0, 100);
+    $issues = array();
+    foreach ((array) ($diagnostics['issues'] ?? array()) as $issue) {
+        if (!is_array($issue)) continue;
+        $fingerprint = awd_clean_fingerprint($issue['fingerprint'] ?? '');
+        if ($fingerprint === '') continue;
+        $issue['fingerprint'] = $fingerprint;
+        $issue['title'] = awd_truncate_text($issue['title'] ?? '', 200);
+        if ($issue['title'] === '') $issue['title'] = 'Detected issue';
+        $issue['description'] = awd_truncate_text($issue['description'] ?? '', 2000);
+        $issues[] = $issue;
+    }
+    $diagnostics['issues'] = array_slice($issues, 0, 50);
+
+    if (isset($diagnostics['integrity']) && is_array($diagnostics['integrity'])) {
+        $integrity = $diagnostics['integrity'];
+        $bound_paths = static function ($paths): array {
+            return array_map(static function ($path) { return awd_truncate_text($path, 300); }, array_slice(array_values((array) $paths), 0, 50));
+        };
+        foreach (array('modified', 'missing', 'unknownPhp') as $key) {
+            if (isset($integrity['core'][$key])) $integrity['core'][$key] = $bound_paths($integrity['core'][$key]);
+        }
+        foreach (array('rootUnknownFiles', 'uploadsPhp', 'muPlugins', 'contentRootPhp') as $key) {
+            if (isset($integrity[$key])) $integrity[$key] = $bound_paths($integrity[$key]);
+        }
+        if (isset($integrity['suspiciousFiles'])) {
+            $integrity['suspiciousFiles'] = array_map(static function ($item) {
+                $item = (array) $item;
+                $item['path'] = awd_truncate_text($item['path'] ?? '', 300);
+                $item['signatures'] = array_map(static function ($signature) { return awd_truncate_text($signature, 60); }, array_slice(array_values((array) ($item['signatures'] ?? array())), 0, 20));
+                return $item;
+            }, array_slice(array_values((array) $integrity['suspiciousFiles']), 0, 50));
+        }
+        if (isset($integrity['fileHashes'])) {
+            $hashes = array();
+            foreach ((array) $integrity['fileHashes'] as $path => $digest) {
+                if (strlen((string) $path) > 300) continue;
+                $hashes[(string) $path] = $digest;
+                if (count($hashes) >= 150) break;
+            }
+            $integrity['fileHashes'] = (object) $hashes;
+        }
+        $diagnostics['integrity'] = $integrity;
     }
     return $diagnostics;
 }

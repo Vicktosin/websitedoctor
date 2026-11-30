@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { agentDiagnosticSchema } from "../lib/agent-diagnostics.ts";
+import { agentDiagnosticSchema, parseAgentDiagnostics, repairsDroppedIssues } from "../lib/agent-diagnostics.ts";
 
 const sample = {
   collectedAt: "2026-11-03T10:00:00.000Z",
@@ -72,4 +72,71 @@ test("drops a malformed measure report instead of rejecting the whole sync", () 
   assert.equal(parsed.success, true);
   assert.equal(parsed.data.performance, undefined);
   assert.equal(parsed.data.site.wpVersion, "6.8");
+});
+
+test("a valid sync needs no repairs", () => {
+  const result = parseAgentDiagnostics(sample);
+  assert.equal(result.success, true);
+  assert.deepEqual(result.repairs, []);
+});
+
+test("repairs over-limit plugin data instead of rejecting the whole sync", () => {
+  const page = (id) => ({ id, url: `https://example.com/page-${id}/`, postType: "page" });
+  const result = parseAgentDiagnostics({
+    ...sample,
+    // A malware finding listing long paths and many signatures runs past the description limit.
+    issues: [{ ...sample.issues[0], description: "x".repeat(2500) }, sample.issues[1]],
+    // The plugin collects up to 250 pages; the app keeps 100.
+    editablePages: Array.from({ length: 140 }, (_, index) => page(index + 1)),
+    site: { ...sample.site, overdueCronCount: 5000 },
+  });
+  assert.equal(result.success, true);
+  assert.equal(result.data.issues.length, 2);
+  assert.equal(result.data.issues[0].description.length, 2000);
+  assert.equal(result.data.editablePages.length, 100);
+  assert.equal(result.data.site.overdueCronCount, 1000);
+  assert.deepEqual(result.repairs.map((repair) => `${repair.action} ${repair.path}`).sort(), [
+    "clamped site.overdueCronCount",
+    "shortened issues[0].description",
+    "trimmed editablePages",
+  ]);
+  assert.equal(repairsDroppedIssues(result.repairs), false);
+});
+
+test("keeps a finding whose identifier has an unexpected character under a cleaned identifier", () => {
+  const result = parseAgentDiagnostics({
+    ...sample,
+    issues: [{ fingerprint: "integrity:theme-modified:astra.child v2", title: "Theme files differ", description: "", severity: "high" }],
+  });
+  assert.equal(result.success, true);
+  assert.equal(result.data.issues[0].fingerprint, "integrity:theme-modified:astra-child-v2");
+  assert.equal(repairsDroppedIssues(result.repairs), false);
+});
+
+test("drops only the broken list item or optional field, and flags dropped findings", () => {
+  const result = parseAgentDiagnostics({
+    ...sample,
+    plugins: [...sample.plugins, { name: "Broken", version: "1.0", file: "broken/broken.php", active: "yes", updateAvailable: false }],
+    issues: [sample.issues[0], { ...sample.issues[1], severity: "urgent" }],
+    site: { ...sample.site, pluginVersion: "0.9.4-beta" },
+    integrity: { scannedAt: "not a date" },
+  });
+  assert.equal(result.success, true);
+  assert.deepEqual(result.data.plugins.map((plugin) => plugin.name), ["Fixture"]);
+  assert.deepEqual(result.data.issues.map((issue) => issue.fingerprint), ["wp-cron-disabled"]);
+  assert.equal(result.data.site.pluginVersion, undefined);
+  assert.equal(result.data.site.wpVersion, "6.8");
+  assert.equal(result.data.integrity, undefined);
+  assert.equal(repairsDroppedIssues(result.repairs), true);
+});
+
+test("still rejects a sync missing required data, naming the fields", () => {
+  const result = parseAgentDiagnostics({ ...sample, collectedAt: "yesterday" });
+  assert.equal(result.success, false);
+  assert.match(result.fields[0], /^collectedAt: /);
+  const missingSite = parseAgentDiagnostics({ ...sample, site: undefined });
+  assert.equal(missingSite.success, false);
+  assert.ok(missingSite.fields.some((field) => field.startsWith("site")));
+  assert.equal(parseAgentDiagnostics(null).success, false);
+  assert.equal(parseAgentDiagnostics([]).success, false);
 });

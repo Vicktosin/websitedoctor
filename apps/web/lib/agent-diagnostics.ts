@@ -186,3 +186,142 @@ export const agentDiagnosticSchema = z.object({
   })).max(50),
   authorizedLogExcerpt: z.string().max(16_384).optional(),
 });
+
+export type AgentDiagnostics = z.output<typeof agentDiagnosticSchema>;
+
+export type DiagnosticRepair = { path: string; action: "shortened" | "trimmed" | "clamped" | "cleaned" | "removed" };
+
+export type DiagnosticParseResult =
+  | { success: true; data: AgentDiagnostics; repairs: DiagnosticRepair[] }
+  | { success: false; fields: string[] };
+
+type Container = Record<PropertyKey, unknown> | unknown[];
+
+const REMOVED = Symbol("removed");
+const MAX_REPAIR_PASSES = 8;
+
+function isContainer(value: unknown): value is Container {
+  return typeof value === "object" && value !== null;
+}
+
+function formatPath(path: readonly PropertyKey[]): string {
+  return path.map((segment, index) => {
+    if (typeof segment === "number") return `[${segment}]`;
+    const key = String(segment);
+    if (/^[A-Za-z_$][\w$]*$/.test(key)) return index === 0 ? key : `.${key}`;
+    return `[${JSON.stringify(key.length > 80 ? `${key.slice(0, 80)}…` : key)}]`;
+  }).join("") || "(payload)";
+}
+
+/** The container holding the last segment of `path`, or null when an ancestor is missing or was removed. */
+function locate(root: Container, path: readonly PropertyKey[]): { container: Container; key: PropertyKey } | null {
+  let container: unknown = root;
+  for (const segment of path.slice(0, -1)) {
+    if (!isContainer(container)) return null;
+    container = (container as Record<PropertyKey, unknown>)[segment as never];
+  }
+  return isContainer(container) ? { container, key: path[path.length - 1] } : null;
+}
+
+function isPresent(container: Container, key: PropertyKey): boolean {
+  if (Array.isArray(container)) return typeof key === "number" && key < container.length && container[key] !== REMOVED;
+  return Object.prototype.hasOwnProperty.call(container, key);
+}
+
+function cleanFingerprint(value: string): string {
+  return value.replace(/[^a-z0-9:_-]+/gi, "-").slice(0, 100);
+}
+
+function repairIssue(root: Container, issue: z.core.$ZodIssue, touched: Set<unknown[]>): DiagnosticRepair | null {
+  const path = issue.path;
+  if (path.length === 0) return null;
+  const location = locate(root, path);
+  if (!location) return null;
+  const { container, key } = location;
+  const record = container as Record<PropertyKey, unknown>;
+  const value = isPresent(container, key) ? record[key as never] : undefined;
+  const id = formatPath(path);
+
+  if (issue.code === "too_big" && typeof issue.maximum === "number") {
+    if (typeof value === "string") { record[key as never] = value.slice(0, issue.maximum); return { path: id, action: "shortened" }; }
+    if (Array.isArray(value)) { value.length = issue.maximum; return { path: id, action: "trimmed" }; }
+    if (typeof value === "number") { record[key as never] = issue.maximum; return { path: id, action: "clamped" }; }
+  }
+  if (issue.code === "too_small" && typeof issue.minimum === "number" && typeof value === "number") {
+    record[key as never] = issue.minimum;
+    return { path: id, action: "clamped" };
+  }
+  // A finding whose identifier has an unexpected character (a theme folder with a dot, say) is kept
+  // under a cleaned identifier rather than lost.
+  if (issue.code === "invalid_format" && path.length === 3 && path[0] === "issues" && path[2] === "fingerprint" && typeof value === "string") {
+    const cleaned = cleanFingerprint(value);
+    if (cleaned !== value && cleaned.length > 0) { record[key as never] = cleaned; return { path: id, action: "cleaned" }; }
+  }
+
+  // Otherwise drop the smallest part that holds the problem: the value itself when it is there, and when it is
+  // missing (a required field) the object or list item around it.
+  for (let depth = path.length; depth >= 1; depth -= 1) {
+    const target = path.slice(0, depth);
+    const found = locate(root, target);
+    if (!found) return null;
+    if (!isPresent(found.container, found.key)) continue;
+    if (Array.isArray(found.container)) {
+      found.container[found.key as number] = REMOVED;
+      touched.add(found.container);
+    } else {
+      delete (found.container as Record<PropertyKey, unknown>)[found.key as never];
+    }
+    return { path: formatPath(target), action: "removed" };
+  }
+  return null;
+}
+
+function describeIssues(issues: readonly z.core.$ZodIssue[]): string[] {
+  return [...new Set(issues.map((issue) => `${formatPath(issue.path)}: ${issue.message}`))].slice(0, 20);
+}
+
+/**
+ * Validate a plugin sync. A payload that breaks a limit is repaired instead of rejected outright: text and lists
+ * over their limit are shortened, out-of-range numbers are clamped, and anything else invalid is dropped at the
+ * smallest enclosing item. Each change is reported so the sync can be logged and the plugin fixed. Required
+ * top-level data that cannot be repaired still rejects the sync, naming the fields.
+ */
+export function parseAgentDiagnostics(input: unknown): DiagnosticParseResult {
+  const first = agentDiagnosticSchema.safeParse(input);
+  if (first.success) return { success: true, data: first.data, repairs: [] };
+  if (!isContainer(input) || Array.isArray(input)) return { success: false, fields: describeIssues(first.error.issues) };
+
+  const draft = structuredClone(input) as Container;
+  const repairs: DiagnosticRepair[] = [];
+  let issues = first.error.issues;
+  for (let pass = 0; pass < MAX_REPAIR_PASSES; pass += 1) {
+    const touched = new Set<unknown[]>();
+    let changed = false;
+    for (const issue of issues) {
+      const repair = repairIssue(draft, issue, touched);
+      if (repair) { repairs.push(repair); changed = true; }
+    }
+    for (const list of touched) {
+      const kept = list.filter((item) => item !== REMOVED);
+      list.length = 0;
+      list.push(...kept);
+    }
+    if (!changed) break;
+    const next = agentDiagnosticSchema.safeParse(draft);
+    if (next.success) {
+      const seen = new Set<string>();
+      return {
+        success: true,
+        data: next.data,
+        repairs: repairs.filter((repair) => { const id = `${repair.action}:${repair.path}`; if (seen.has(id)) return false; seen.add(id); return true; }),
+      };
+    }
+    issues = next.error.issues;
+  }
+  return { success: false, fields: describeIssues(first.error.issues) };
+}
+
+/** True when a repair dropped detected issues, so absent findings must not be treated as fixed. */
+export function repairsDroppedIssues(repairs: readonly DiagnosticRepair[]): boolean {
+  return repairs.some((repair) => /^issues(\[\d+\])?$/.test(repair.path) && (repair.action === "removed" || repair.action === "trimmed"));
+}

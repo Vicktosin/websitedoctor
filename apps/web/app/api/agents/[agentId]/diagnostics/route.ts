@@ -1,6 +1,6 @@
 import { after, NextResponse } from "next/server";
 import { authenticateAgent } from "@/lib/agent-auth";
-import { agentDiagnosticSchema } from "@/lib/agent-diagnostics";
+import { parseAgentDiagnostics, repairsDroppedIssues } from "@/lib/agent-diagnostics";
 import { db } from "@/lib/db";
 import { readBoundedJson } from "@/lib/request-json";
 import { deriveEvidenceSignals, selectRelevantTools } from "@/lib/ai/tool-registry";
@@ -20,8 +20,19 @@ export async function POST(
   if (auth.agent.id !== agentId) return NextResponse.json({ error: "Agent identity mismatch." }, { status: 403 });
   const body = await readBoundedJson(request, 120_000);
   if (body === null) return NextResponse.json({ error: "Diagnostic payload is invalid or too large." }, { status: 413 });
-  const parsed = agentDiagnosticSchema.safeParse(body);
-  if (!parsed.success) return NextResponse.json({ error: "Diagnostic payload is invalid." }, { status: 400 });
+  const parsed = parseAgentDiagnostics(body);
+  if (!parsed.success) {
+    console.warn("Rejected WordPress diagnostics", JSON.stringify({ agentId, websiteId: auth.agent.websiteId, fields: parsed.fields }));
+    return NextResponse.json({
+      error: `Diagnostic payload is invalid: ${parsed.fields.slice(0, 3).join("; ")}`,
+      fields: parsed.fields,
+    }, { status: 400 });
+  }
+  if (parsed.repairs.length > 0) {
+    console.warn("Repaired WordPress diagnostics", JSON.stringify({ agentId, websiteId: auth.agent.websiteId, repairs: parsed.repairs.slice(0, 50) }));
+  }
+  // When a finding had to be dropped, an absent finding is not evidence that it was fixed.
+  const issuesComplete = !repairsDroppedIssues(parsed.repairs);
 
   const website = await db.website.findUnique({
     where: { id: auth.agent.websiteId },
@@ -158,7 +169,7 @@ export async function POST(
   }
   const activeFingerprints = parsed.data.issues.map((issue) => `wp:${issue.fingerprint}`);
   const logEvidenceUnavailable = parsed.data.phpErrorLog?.status !== "readable";
-  await db.issue.updateMany({
+  if (issuesComplete) await db.issue.updateMany({
     where: {
       websiteId: auth.agent.websiteId,
       source: "wordpress_plugin",
@@ -195,5 +206,6 @@ export async function POST(
         authorizedLogExcerpt: parsed.data.authorizedLogExcerpt,
       }, issue)).map((tool) => tool.id)))],
     aiAnalysis: "run by the central application when requested; plugin does not run an AI model",
+    ...(parsed.repairs.length > 0 ? { repairs: parsed.repairs.slice(0, 50) } : {}),
   });
 }
